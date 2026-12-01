@@ -10,6 +10,7 @@ const authRoutes = require("./src/routes/auth.routes");
 const reservationRoutes = require("./src/routes/reservation.routes");
 const tableRoutes = require("./src/routes/table.routes");
 const insightsRoutes = require("./src/routes/insights.routes");
+const orderRoutes = require("./src/routes/order.routes");
 
 const authMiddleware = require("./src/middlewares/auth.middleware");
 const roleMiddleware = require("./src/middlewares/role.middleware");
@@ -86,6 +87,7 @@ app.use("/api/reservations", reservationRoutes);
 app.use("/api/ai", aiRoutes);
 app.use("/api/tables", tableRoutes);
 app.use("/api/insights", insightsRoutes);
+app.use("/api/orders", orderRoutes);
 
 // 404 handler
 app.use((req, res) => {
