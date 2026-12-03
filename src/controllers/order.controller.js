@@ -218,6 +218,7 @@ const cancelOrder = async (req, res) => {
         _id: id,
         user: userId,
         status: "PLACED",
+        paymentMethod: "CASH",
         paymentStatus: "PENDING",
       },
       {

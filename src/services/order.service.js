@@ -4,8 +4,6 @@ const { getMenuItemById } = require("../data/menuData");
 
 const MAX_QUANTITY = 99;
 const MAX_ORDER_ITEMS = 100;
-
-// Demo pricing configuration
 const TAX_RATE = 0.05;
 const DELIVERY_CHARGE = 40;
 
@@ -13,6 +11,11 @@ const ORDER_TYPES = [
   "DINE_IN",
   "TAKEAWAY",
   "DELIVERY",
+];
+
+const PAYMENT_METHODS = [
+  "CASH",
+  "ONLINE",
 ];
 
 const createError = (message, statusCode = 400) => {
@@ -192,11 +195,10 @@ const createOrder = async (userId, orderData) => {
   }
 
   // Online payment will be implemented later
-  if (paymentMethod !== "CASH") {
-    throw createError(
-      "Only cash payment is currently supported"
-    );
-  }
+  // Validate supported payment methods
+if (!PAYMENT_METHODS.includes(paymentMethod)) {
+  throw createError("Invalid payment method");
+}
 
   const calculatedOrder = calculateOrder(
     items,
@@ -220,10 +222,20 @@ const createOrder = async (userId, orderData) => {
     specialInstructions:
       specialInstructions?.trim() || "",
 
-    paymentMethod: "CASH",
-    paymentStatus: "PENDING",
-    status: "PLACED",
-    currency: "INR",
+    paymentMethod,
+
+paymentProvider:
+  paymentMethod === "ONLINE"
+    ? "STRIPE"
+    : "CASH",
+
+paymentStatus: "PENDING",
+payment: null,
+paymentExpiresAt: null,
+paidAt: null,
+
+status: "PLACED",
+currency: "INR",
   });
 
   return order;

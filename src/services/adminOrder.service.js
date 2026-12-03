@@ -28,6 +28,11 @@ const paymentStatuses = [
   "REFUNDED",
 ];
 
+const paymentMethods = [
+  "CASH",
+  "ONLINE",
+];
+
 // ========================================
 // VALIDATION HELPERS
 // ========================================
@@ -78,14 +83,15 @@ async function listOrders(query = {}) {
   const page = integer(query.page, 1, 10000);
   const limit = integer(query.limit, 10, 50);
 
-  // Base filters exclude the selected order status.
-  // This allows every status tab to display its
-  // matching count independently.
+  // Exclude selected order status from base filters
+  // so each status tab displays its matching count.
+
   const baseFilter = {};
 
   const allowedFilters = [
     ["orderType", types],
     ["paymentStatus", paymentStatuses],
+    ["paymentMethod", paymentMethods],
   ];
 
   for (const [key, allowed] of allowedFilters) {
@@ -101,7 +107,8 @@ async function listOrders(query = {}) {
     }
   }
 
-  // Customer name, phone and order reference search.
+  // Search by customer name, phone or order number.
+
   if (query.search !== undefined) {
     if (
       typeof query.search !== "string" ||
@@ -113,7 +120,6 @@ async function listOrders(query = {}) {
     const search = query.search.trim();
 
     if (search) {
-      // Escape regex special characters.
       const pattern = search.replace(
         /[.*+?^${}()|[\]\\]/g,
         "\\$&"
@@ -132,7 +138,8 @@ async function listOrders(query = {}) {
     }
   }
 
-  // Apply the selected status only to the order list.
+  // Apply selected status only to order results.
+
   const filter = { ...baseFilter };
 
   if (
@@ -146,7 +153,6 @@ async function listOrders(query = {}) {
     filter.status = query.status;
   }
 
-  // Fetch paginated orders and matching status counts.
   const [data, countRows] = await Promise.all([
     Order.find(filter)
       .sort({
@@ -172,7 +178,6 @@ async function listOrders(query = {}) {
     ]),
   ]);
 
-  // Include every status, even when its count is zero.
   const statusCounts = createStatusCounts();
 
   let totalMatchingOrders = 0;
@@ -185,7 +190,6 @@ async function listOrders(query = {}) {
     }
   }
 
-  // Pagination must reflect the selected status.
   const total = filter.status
     ? statusCounts[filter.status]
     : totalMatchingOrders;
@@ -233,6 +237,10 @@ async function atomicUpdate(order, changes) {
       _id: order._id,
       status: order.status,
       paymentStatus: order.paymentStatus,
+      paymentMethod: order.paymentMethod,
+
+      // Ensure the payment reference has not changed.
+      payment: order.payment ?? null,
     },
     {
       $set: changes,
@@ -245,7 +253,7 @@ async function atomicUpdate(order, changes) {
 
   if (!updated) {
     fail(
-      "Order changed. Refresh and try again.",
+      "Order or payment changed. Refresh and try again.",
       409
     );
   }
@@ -283,12 +291,43 @@ async function updateStatus(id, status) {
     fail("Invalid order status transition", 409);
   }
 
+  // ======================================
+  // ONLINE PAYMENT SECURITY
+  // ======================================
+
+  // Online orders must be paid before
+  // restaurant processing can begin or continue.
+
+  if (order.paymentMethod === "ONLINE") {
+    if (order.paymentStatus !== "PAID") {
+      fail(
+        "Online payment must be verified before processing this order",
+        409
+      );
+    }
+
+    if (
+      order.paymentProvider !== "STRIPE" ||
+      !order.payment ||
+      !order.paidAt
+    ) {
+      fail(
+        "Verified online payment details are missing",
+        409
+      );
+    }
+  }
+
+  // ======================================
+  // COMPLETION PAYMENT VALIDATION
+  // ======================================
+
   if (
     status === "COMPLETED" &&
     order.paymentStatus !== "PAID"
   ) {
     fail(
-      "Record payment before completing the order",
+      "Payment must be completed before closing the order",
       409
     );
   }
@@ -312,7 +351,7 @@ async function cancelOrder(id, reason) {
   if (
     typeof reason !== "string" ||
     !reason.trim() ||
-    reason.length > 500
+    reason.trim().length > 500
   ) {
     fail(
       "Enter a cancellation reason (1–500 characters)"
@@ -320,6 +359,16 @@ async function cancelOrder(id, reason) {
   }
 
   const order = await currentOrder(id);
+
+  // Online payment cancellation must be handled
+  // through a dedicated payment-aware workflow.
+
+  if (order.paymentMethod === "ONLINE") {
+    fail(
+      "Online orders require payment-aware cancellation or refund processing",
+      409
+    );
+  }
 
   const cancellableStatuses = [
     "PLACED",
@@ -329,6 +378,7 @@ async function cancelOrder(id, reason) {
   ];
 
   if (
+    order.paymentMethod !== "CASH" ||
     !cancellableStatuses.includes(order.status) ||
     order.paymentStatus !== "PENDING"
   ) {
@@ -349,6 +399,15 @@ async function cancelOrder(id, reason) {
 async function collectPayment(id) {
   const order = await currentOrder(id);
 
+  // Prevent manual payment updates for Stripe orders.
+
+  if (order.paymentMethod !== "CASH") {
+    fail(
+      "Online payments must be verified through the payment provider",
+      409
+    );
+  }
+
   const eligibleStatus =
     order.orderType === "DELIVERY"
       ? "OUT_FOR_DELIVERY"
@@ -356,7 +415,6 @@ async function collectPayment(id) {
 
   if (
     order.status !== eligibleStatus ||
-    order.paymentMethod !== "CASH" ||
     order.paymentStatus !== "PENDING"
   ) {
     fail(
@@ -366,6 +424,7 @@ async function collectPayment(id) {
   }
 
   return atomicUpdate(order, {
+    paymentProvider: "CASH",
     paymentStatus: "PAID",
     paidAt: new Date(),
   });
@@ -389,6 +448,7 @@ async function getStats() {
           $sum: "$totalAmount",
         },
 
+        // Total recorded payments
         collected: {
           $sum: {
             $cond: [
@@ -401,6 +461,7 @@ async function getStats() {
           },
         },
 
+        // Outstanding payments
         pending: {
           $sum: {
             $cond: [
@@ -425,6 +486,82 @@ async function getStats() {
             ],
           },
         },
+
+        // Cash payment collection
+        cashCollected: {
+          $sum: {
+            $cond: [
+              {
+                $and: [
+                  {
+                    $eq: ["$paymentMethod", "CASH"],
+                  },
+                  {
+                    $eq: ["$paymentStatus", "PAID"],
+                  },
+                ],
+              },
+              "$totalAmount",
+              0,
+            ],
+          },
+        },
+
+        // Online payment collection
+        onlineCollected: {
+          $sum: {
+            $cond: [
+              {
+                $and: [
+                  {
+                    $eq: ["$paymentMethod", "ONLINE"],
+                  },
+                  {
+                    $eq: ["$paymentStatus", "PAID"],
+                  },
+                ],
+              },
+              "$totalAmount",
+              0,
+            ],
+          },
+        },
+
+        // Fully refunded order amount
+        refunded: {
+          $sum: {
+            $cond: [
+              {
+                $eq: ["$paymentStatus", "REFUNDED"],
+              },
+              "$totalAmount",
+              0,
+            ],
+          },
+        },
+
+        // Failed online payment amount
+        failedOnline: {
+          $sum: {
+            $cond: [
+              {
+                $and: [
+                  {
+                    $eq: ["$paymentMethod", "ONLINE"],
+                  },
+                  {
+                    $eq: ["$paymentStatus", "FAILED"],
+                  },
+                  {
+                    $ne: ["$status", "CANCELLED"],
+                  },
+                ],
+              },
+              "$totalAmount",
+              0,
+            ],
+          },
+        },
       },
     },
   ]);
@@ -436,12 +573,24 @@ async function getStats() {
   let pendingAmount = 0;
   let totalOrderValue = 0;
 
+  let cashCollectedAmount = 0;
+  let onlineCollectedAmount = 0;
+  let refundedAmount = 0;
+  let failedOnlineAmount = 0;
+
   for (const row of rows) {
-    statusCounts[row._id] = row.count;
+    if (statuses.includes(row._id)) {
+      statusCounts[row._id] = row.count;
+    }
 
     totalOrders += row.count;
     collectedAmount += row.collected;
     pendingAmount += row.pending;
+
+    cashCollectedAmount += row.cashCollected;
+    onlineCollectedAmount += row.onlineCollected;
+    refundedAmount += row.refunded;
+    failedOnlineAmount += row.failedOnline;
 
     if (row._id !== "CANCELLED") {
       totalOrderValue += row.orderValue;
@@ -449,11 +598,19 @@ async function getStats() {
   }
 
   return {
+    // Existing analytics fields
     totalOrders,
     statusCounts,
     collectedAmount: round(collectedAmount),
     pendingAmount: round(pendingAmount),
     totalOrderValue: round(totalOrderValue),
+
+    // New payment analytics fields
+    cashCollectedAmount: round(cashCollectedAmount),
+    onlineCollectedAmount: round(onlineCollectedAmount),
+    refundedAmount: round(refundedAmount),
+    failedOnlineAmount: round(failedOnlineAmount),
+
     currency: "INR",
   };
 }

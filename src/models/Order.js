@@ -2,13 +2,57 @@
 const mongoose = require("mongoose");
 const { randomUUID } = require("crypto");
 
+// ========================================
+// ORDER CONFIGURATION
+// ========================================
+
+const ORDER_TYPES = [
+  "DINE_IN",
+  "TAKEAWAY",
+  "DELIVERY",
+];
+
+const ORDER_STATUSES = [
+  "PLACED",
+  "CONFIRMED",
+  "PREPARING",
+  "READY",
+  "OUT_FOR_DELIVERY",
+  "COMPLETED",
+  "CANCELLED",
+];
+
+const PAYMENT_METHODS = [
+  "CASH",
+  "ONLINE",
+];
+
+const PAYMENT_STATUSES = [
+  "PENDING",
+  "PAID",
+  "FAILED",
+  "REFUNDED",
+];
+
+const PAYMENT_PROVIDERS = [
+  "CASH",
+  "STRIPE",
+];
+
+const isValidAmount = (value) =>
+  Number.isFinite(value) && value >= 0;
+
+// ========================================
+// ORDER ITEM SCHEMA
+// ========================================
+
 const orderItemSchema = new mongoose.Schema(
   {
     foodId: {
       type: Number,
       required: true,
       min: 1,
-      validate: Number.isInteger,
+      validate: Number.isSafeInteger,
     },
 
     name: {
@@ -26,6 +70,7 @@ const orderItemSchema = new mongoose.Schema(
       type: Number,
       required: true,
       min: 0,
+      validate: isValidAmount,
     },
 
     quantity: {
@@ -40,13 +85,21 @@ const orderItemSchema = new mongoose.Schema(
       type: Number,
       required: true,
       min: 0,
+      validate: isValidAmount,
     },
   },
-  { _id: false }
+  {
+    _id: false,
+  }
 );
+
+// ========================================
+// MAIN ORDER SCHEMA
+// ========================================
 
 const orderSchema = new mongoose.Schema(
   {
+    // Order identification
     orderNumber: {
       type: String,
       required: true,
@@ -62,21 +115,30 @@ const orderSchema = new mongoose.Schema(
       index: true,
     },
 
+    // Ordered food items
     items: {
       type: [orderItemSchema],
       required: true,
       validate: {
         validator: (items) =>
-          Array.isArray(items) && items.length > 0,
-        message: "Order must contain at least one item",
+          Array.isArray(items) &&
+          items.length > 0 &&
+          items.length <= 100,
+        message:
+          "Order must contain between 1 and 100 items",
       },
     },
 
+    // Order type
     orderType: {
       type: String,
-      enum: ["DINE_IN", "TAKEAWAY", "DELIVERY"],
+      enum: ORDER_TYPES,
       required: true,
     },
+
+    // ========================================
+    // CUSTOMER DETAILS
+    // ========================================
 
     customerName: {
       type: String,
@@ -110,75 +172,107 @@ const orderSchema = new mongoose.Schema(
       },
     },
 
+    // ========================================
+    // ORDER PRICING
+    // ========================================
+
     subtotal: {
       type: Number,
       required: true,
       min: 0,
+      validate: isValidAmount,
     },
 
     tax: {
       type: Number,
       default: 0,
       min: 0,
+      validate: isValidAmount,
     },
 
     deliveryCharge: {
       type: Number,
       default: 0,
       min: 0,
+      validate: isValidAmount,
     },
 
     totalAmount: {
       type: Number,
       required: true,
       min: 0,
+      validate: isValidAmount,
     },
 
     currency: {
       type: String,
+      enum: ["INR"],
       default: "INR",
     },
 
+    // ========================================
+    // ORDER LIFECYCLE
+    // ========================================
+
     status: {
       type: String,
-      enum: [
-        "PLACED",
-        "CONFIRMED",
-        "PREPARING",
-        "READY",
-        "OUT_FOR_DELIVERY",
-        "COMPLETED",
-        "CANCELLED",
-      ],
+      enum: ORDER_STATUSES,
       default: "PLACED",
       index: true,
     },
 
+    // ========================================
+    // PAYMENT INFORMATION
+    // ========================================
+
     paymentMethod: {
       type: String,
-      enum: ["CASH", "ONLINE"],
+      enum: PAYMENT_METHODS,
       default: "CASH",
+    },
+
+    paymentProvider: {
+      type: String,
+      enum: PAYMENT_PROVIDERS,
+      default: function () {
+        return this.paymentMethod === "ONLINE"
+          ? "STRIPE"
+          : "CASH";
+      },
     },
 
     paymentStatus: {
       type: String,
-      enum: [
-        "PENDING",
-        "PAID",
-        "FAILED",
-        "REFUNDED",
-      ],
+      enum: PAYMENT_STATUSES,
       default: "PENDING",
     },
 
-    // Payment collection timestamp
+    // Current payment transaction reference
+    payment: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Payment",
+      default: null,
+    },
+
+    // Stripe Checkout expiration timestamp
+    paymentExpiresAt: {
+      type: Date,
+      default: null,
+    },
+
+    // Verified payment or cash collection time
     paidAt: {
       type: Date,
       default: null,
     },
 
+    // ========================================
+    // CANCELLATION AND COMPLETION
+    // ========================================
+
     cancellationReason: {
       type: String,
+      trim: true,
       default: "",
       maxlength: 500,
     },
@@ -206,14 +300,27 @@ const orderSchema = new mongoose.Schema(
   }
 );
 
+// ========================================
+// DATABASE INDEXES
+// ========================================
+
 // Customer order history
-orderSchema.index({ user: 1, createdAt: -1 });
+orderSchema.index({
+  user: 1,
+  createdAt: -1,
+});
 
 // Order status filtering
-orderSchema.index({ status: 1, createdAt: -1 });
+orderSchema.index({
+  status: 1,
+  createdAt: -1,
+});
 
 // Admin order listing
-orderSchema.index({ createdAt: -1, _id: -1 });
+orderSchema.index({
+  createdAt: -1,
+  _id: -1,
+});
 
 // Admin payment filtering
 orderSchema.index({
@@ -221,4 +328,18 @@ orderSchema.index({
   createdAt: -1,
 });
 
-module.exports = mongoose.model("Order", orderSchema);
+// Online payment status filtering
+orderSchema.index({
+  paymentMethod: 1,
+  paymentStatus: 1,
+  createdAt: -1,
+});
+
+// ========================================
+// EXPORT MODEL
+// ========================================
+
+module.exports = mongoose.model(
+  "Order",
+  orderSchema
+);

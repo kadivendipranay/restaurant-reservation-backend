@@ -1,2 +1,12 @@
 node_modules/
 .env
+.env.*
+!.env.example
+
+# Stripe CLI
+/stripe/
+
+# Temporary development scripts
+make-admin.js
+recover-test-payment.js
+reconcile-test-payment.js

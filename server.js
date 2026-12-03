@@ -14,6 +14,8 @@ const orderRoutes = require("./src/routes/order.routes");
 
 const authMiddleware = require("./src/middlewares/auth.middleware");
 const roleMiddleware = require("./src/middlewares/role.middleware");
+const Order = require("./src/models/Order");
+const Payment = require("./src/models/Payment");
 
 const app = express();
 
@@ -34,8 +36,35 @@ const allowedOrigins = [
   "http://localhost:5173",
   "http://localhost:3000",
 ];
+const paymentRoutes = require(
+  "./src/routes/payment.routes"
+);
+
+const {
+  handleStripeWebhook,
+} = require(
+  "./src/controllers/stripeWebhook.controller"
+);
+
 
 // Middleware
+// ========================================
+// STRIPE WEBHOOK - RAW BODY REQUIRED
+// ========================================
+
+app.post(
+  "/api/payments/webhook",
+  express.raw({
+    type: "application/json",
+    limit: "1mb",
+  }),
+  handleStripeWebhook
+);
+
+// ========================================
+// JSON MIDDLEWARE
+// ========================================
+
 app.use(express.json({ limit: "1mb" }));
 
 app.use(
@@ -89,6 +118,8 @@ app.use("/api/tables", tableRoutes);
 app.use("/api/insights", insightsRoutes);
 app.use("/api/orders", orderRoutes);
 
+// Enable after webhook configuration and safety checks.
+app.use("/api/payments", paymentRoutes);
 // 404 handler
 app.use((req, res) => {
   res.status(404).json({
@@ -119,14 +150,27 @@ const PORT = process.env.PORT || 5000;
 
 mongoose
   .connect(process.env.MONGO_URI)
-  .then(() => {
-    console.log("MongoDB Connected Successfully");
+  .then(async () => {
+    console.log("MongoDB connected successfully");
+
+    await Order.createIndexes();
+    await Payment.createIndexes();
+
+    console.log(
+      "Order and Payment indexes verified"
+    );
 
     app.listen(PORT, "0.0.0.0", () => {
-      console.log(`Server started on port ${PORT}`);
+      console.log(
+        `Server running on port ${PORT}`
+      );
     });
   })
   .catch((error) => {
-    console.error("MongoDB connection error:", error.message);
+    console.error(
+      "Backend startup failed:",
+      error.message
+    );
+
     process.exit(1);
   });
