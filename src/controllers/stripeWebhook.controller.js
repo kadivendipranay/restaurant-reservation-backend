@@ -158,6 +158,15 @@ async function validateSession(
 // PROCESS SUCCESSFUL PAYMENT
 // ========================================
 
+async function runTransactionWithResult(dbSession, callback) {
+  let result;
+  await dbSession.withTransaction(async () => {
+    result = await callback();
+    return result;
+  });
+  return result;
+}
+
 async function processSuccessfulPayment(
   checkoutSession,
   eventCreated
@@ -191,7 +200,7 @@ async function processSuccessfulPayment(
   const dbSession = await mongoose.startSession();
 
   try {
-    return await dbSession.withTransaction(async () => {
+    return await runTransactionWithResult(dbSession, async () => {
       const {
         order,
         payment,
@@ -296,7 +305,7 @@ async function processExpiredPayment(
   const dbSession = await mongoose.startSession();
 
   try {
-    return await dbSession.withTransaction(async () => {
+    return await runTransactionWithResult(dbSession, async () => {
       const {
         order,
         payment,
@@ -579,7 +588,51 @@ async function reconcileTestPayment(eventId, orderId) {
   return processSuccessfulPayment(current, event.created);
 }
 
+async function reconcileExpiredTestPayment(sessionId) {
+  // Restrict reconciliation to the development sandbox.
+  if (
+    process.env.NODE_ENV === "production" ||
+    mongoose.connection.name !== "restaurantdb_dev" ||
+    !process.env.STRIPE_SECRET_KEY?.trim().startsWith("sk_test_")
+  ) {
+    fail("Reconciliation is restricted to the development sandbox");
+  }
+
+  if (
+    typeof sessionId !== "string" ||
+    !/^cs_test_[A-Za-z0-9]+$/.test(sessionId)
+  ) {
+    fail("Invalid Stripe Checkout Session ID");
+  }
+
+  // Retrieve the authoritative session from Stripe.
+  const session = await stripe.checkout.sessions.retrieve(
+    sessionId
+  );
+
+  if (
+    session.id !== sessionId ||
+    session.livemode !== false ||
+    session.mode !== "payment" ||
+    session.metadata?.application !== "ReserveDine"
+  ) {
+    fail("Invalid Stripe sandbox session");
+  }
+
+  if (
+    session.status !== "expired" ||
+    session.payment_status !== "unpaid"
+  ) {
+    return "IGNORED_NON_EXPIRED_SESSION";
+  }
+
+  // Reuse the existing atomic expiration logic.
+  return processExpiredPayment(session);
+}
+
+
 module.exports = {
   handleStripeWebhook,
   reconcileTestPayment,
+  reconcileExpiredTestPayment,
 };

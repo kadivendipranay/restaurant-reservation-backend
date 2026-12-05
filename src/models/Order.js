@@ -1,4 +1,6 @@
 
+// src/models/Order.js
+
 const mongoose = require("mongoose");
 const { randomUUID } = require("crypto");
 
@@ -41,6 +43,11 @@ const PAYMENT_PROVIDERS = [
 
 const isValidAmount = (value) =>
   Number.isFinite(value) && value >= 0;
+
+const IDEMPOTENCY_KEY_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+const FINGERPRINT_PATTERN = /^[0-9a-f]{64}$/;
 
 // ========================================
 // ORDER ITEM SCHEMA
@@ -113,6 +120,41 @@ const orderSchema = new mongoose.Schema(
       ref: "User",
       required: true,
       index: true,
+    },
+
+    // ========================================
+    // ORDER IDEMPOTENCY
+    // ========================================
+
+    // Unique checkout request identifier.
+    // Optional for compatibility with existing orders.
+    idempotencyKey: {
+      type: String,
+      trim: true,
+      lowercase: true,
+      immutable: true,
+      select: false,
+      match: [
+        IDEMPOTENCY_KEY_PATTERN,
+        "Invalid order idempotency key",
+      ],
+      required: function () {
+        return Boolean(this.requestFingerprint);
+      },
+    },
+
+    // SHA-256 hash of the normalized order request.
+    requestFingerprint: {
+      type: String,
+      immutable: true,
+      select: false,
+      match: [
+        FINGERPRINT_PATTERN,
+        "Invalid order request fingerprint",
+      ],
+      required: function () {
+        return Boolean(this.idempotencyKey);
+      },
     },
 
     // Ordered food items
@@ -303,6 +345,27 @@ const orderSchema = new mongoose.Schema(
 // ========================================
 // DATABASE INDEXES
 // ========================================
+
+// Prevent duplicate checkout requests
+// for the same authenticated customer.
+//
+// Partial index preserves compatibility
+// with older orders without idempotency keys.
+orderSchema.index(
+  {
+    user: 1,
+    idempotencyKey: 1,
+  },
+  {
+    unique: true,
+    name: "unique_user_order_idempotency",
+    partialFilterExpression: {
+      idempotencyKey: {
+        $type: "string",
+      },
+    },
+  }
+);
 
 // Customer order history
 orderSchema.index({
