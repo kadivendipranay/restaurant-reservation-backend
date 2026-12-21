@@ -1,4 +1,4 @@
-
+//stripeWebhook.controller.js
 const mongoose = require("mongoose");
 
 const stripe = require("../config/stripe");
@@ -43,6 +43,12 @@ function isReserveDineSession(checkoutSession) {
   );
 }
 
+// Missing engine metadata is supported for legacy Node sessions.
+function isNodePaymentSession(checkoutSession) {
+  const engine = checkoutSession?.metadata?.paymentEngine;
+  return engine === undefined || engine === "NODE";
+}
+
 // ========================================
 // VALIDATE STRIPE SESSION
 // ========================================
@@ -52,6 +58,10 @@ async function validateSession(
   dbSession
 ) {
   const metadata = checkoutSession.metadata || {};
+
+  if (!isNodePaymentSession(checkoutSession)) {
+    fail("Stripe session is not owned by the Node payment engine");
+  }
 
   const {
     orderId,
@@ -89,6 +99,10 @@ async function validateSession(
     user: userId,
     provider: "STRIPE",
     livemode: false,
+    $or: [
+      { paymentEngine: "NODE" },
+      { paymentEngine: { $exists: false } },
+    ],
   }).session(dbSession);
 
   if (!payment) {
@@ -497,6 +511,14 @@ async function handleStripeWebhook(req, res) {
       });
     }
 
+    if (!isNodePaymentSession(checkoutSession)) {
+      console.log("Non-Node Stripe session ignored:", event.id);
+      return res.status(200).json({
+        received: true,
+        ignored: true,
+      });
+    }
+
     let result;
 
     switch (event.type) {
@@ -556,6 +578,7 @@ async function reconcileTestPayment(eventId, orderId) {
   if (event.id !== eventId || event.livemode !== false ||
       event.type !== "checkout.session.completed" ||
       snapshot?.object !== "checkout.session" ||
+      !isNodePaymentSession(snapshot) ||
       snapshot.metadata?.application !== "ReserveDine" ||
       snapshot.metadata.orderId !== orderId ||
       snapshot.status !== "complete" || snapshot.payment_status !== "paid") {
@@ -565,6 +588,7 @@ async function reconcileTestPayment(eventId, orderId) {
   if (current.id !== snapshot.id || current.livemode !== false ||
       current.status !== "complete" || current.payment_status !== "paid" ||
       current.metadata?.application !== "ReserveDine" ||
+      !isNodePaymentSession(current) ||
       current.metadata.orderId !== orderId ||
       current.metadata.paymentId !== snapshot.metadata.paymentId ||
       current.payment_intent !== snapshot.payment_intent ||
@@ -614,7 +638,8 @@ async function reconcileExpiredTestPayment(sessionId) {
     session.id !== sessionId ||
     session.livemode !== false ||
     session.mode !== "payment" ||
-    session.metadata?.application !== "ReserveDine"
+    session.metadata?.application !== "ReserveDine" ||
+    !isNodePaymentSession(session)
   ) {
     fail("Invalid Stripe sandbox session");
   }

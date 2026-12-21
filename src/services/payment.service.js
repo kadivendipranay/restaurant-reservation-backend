@@ -1,9 +1,10 @@
-
+//payment.service.js
 const mongoose = require("mongoose");
 
 const Order = require("../models/Order");
 const Payment = require("../models/Payment");
 const stripe = require("../config/stripe");
+const javaPayment = require("./javaPayment.client");
 
 // ========================================
 // PAYMENT CONFIGURATION
@@ -18,6 +19,33 @@ const ACTIVE_PAYMENT_STATUSES = [
 ];
 
 const MAX_TRANSACTION_ATTEMPTS = 3;
+
+// Keep disabled until verified Java-to-MongoDB synchronization exists.
+const JAVA_CHECKOUT_READY = false;
+
+function assertEngineAvailable(engine) {
+  if (engine === "NODE") return;
+  if (engine === "JAVA" && JAVA_CHECKOUT_READY &&
+      process.env.NODE_ENV !== "production") return;
+  fail("Payment engine is not enabled for checkout", 503);
+}
+
+function getConfiguredEngine() {
+  const engine = process.env.PAYMENT_ENGINE || "NODE";
+  assertEngineAvailable(engine);
+  return engine;
+}
+
+function getAttemptEngine(payment) {
+  return payment.paymentEngine === undefined ? "NODE" : payment.paymentEngine;
+}
+
+function createPaymentExpiration() {
+  return new Date(
+    (Math.floor(Date.now() / 1000) +
+      CHECKOUT_EXPIRY_MINUTES * 60) * 1000
+  );
+}
 
 // ========================================
 // VALIDATION HELPERS
@@ -144,6 +172,12 @@ async function getPayableOrder(
 // ========================================
 
 function validatePayment(order, payment) {
+  const engine = getAttemptEngine(payment);
+  assertEngineAvailable(engine);
+  if (engine === "NODE" && payment.javaTransactionId) {
+    fail("Payment attempt belongs to another payment engine", 409);
+  }
+
   if (
     String(payment.order) !== String(order._id) ||
     String(payment.user) !== String(order.user) ||
@@ -181,7 +215,8 @@ function validatePayment(order, payment) {
 
 async function preparePaymentAttempt(
   userId,
-  orderId
+  orderId,
+  configuredEngine
 ) {
   for (
     let attempt = 1;
@@ -274,10 +309,8 @@ async function preparePaymentAttempt(
                 status: "PENDING",
                 livemode: false,
 
-                expiresAt: new Date(
-                  Date.now() +
-                    CHECKOUT_EXPIRY_MINUTES * 60 * 1000
-                ),
+                paymentEngine: configuredEngine,
+                expiresAt: createPaymentExpiration(),
               },
             ],
             {
@@ -367,6 +400,8 @@ function validateCheckoutSession(
   if (
     session.client_reference_id !== String(order._id) ||
     metadata.application !== "ReserveDine" ||
+    (metadata.paymentEngine !== undefined &&
+      metadata.paymentEngine !== "NODE") ||
     metadata.orderId !== String(order._id) ||
     metadata.paymentId !== String(payment._id) ||
     metadata.userId !== String(order.user) ||
@@ -397,6 +432,12 @@ function validateCheckoutSession(
     session.expires_at <= Math.floor(Date.now() / 1000)
   ) {
     fail("Stripe Checkout session has expired", 409);
+  }
+
+  // Legacy MongoDB timestamps may contain milliseconds.
+  // Stripe stores expiration as whole Unix seconds.
+  if (session.expires_at !== Math.floor(payment.expiresAt.getTime() / 1000)) {
+    fail("Stripe Checkout expiration mismatch", 502);
   }
 
   if (
@@ -484,13 +525,19 @@ async function verifyCurrentPayment(order, payment) {
 // ========================================
 
 async function createCheckoutSession(userId, orderId) {
+  const configuredEngine = getConfiguredEngine();
   const frontendUrl = getFrontendUrl();
 
   const { order, payment } =
     await preparePaymentAttempt(
       userId,
-      orderId
+      orderId,
+      configuredEngine
     );
+
+  if (getAttemptEngine(payment) === "JAVA") {
+    return createJavaCheckout(order, payment);
+  }
 
   // Reuse an existing Stripe Checkout Session.
 
@@ -652,6 +699,53 @@ async function createCheckoutSession(userId, orderId) {
     updatedPayment,
     session
   );
+}
+
+// Java routing is prepared but intentionally unreachable until synchronization is ready.
+async function createJavaCheckout(order, payment) {
+  assertEngineAvailable("JAVA");
+  const expiresAt = payment.expiresAt.toISOString();
+  const transaction = await javaPayment.createTransaction({
+    paymentAttemptId: String(payment._id),
+    idempotencyKey: payment.idempotencyKey,
+    orderId: String(order._id),
+    userId: String(order.user),
+    amount: payment.amount / 100,
+    currency: payment.currency,
+    expiresAt,
+  });
+  if (payment.javaTransactionId &&
+      payment.javaTransactionId !== transaction.transactionId) {
+    fail("Java transaction reference mismatch", 409);
+  }
+  if (!["CREATED", "INITIATED"].includes(transaction.status)) {
+    fail("Java payment requires reconciliation", 409);
+  }
+  const linked = await Payment.findOneAndUpdate({
+    _id: payment._id, order: order._id, user: order.user,
+    paymentEngine: "JAVA", status: "PENDING",
+    $or: [{ javaTransactionId: null }, { javaTransactionId: transaction.transactionId }],
+  }, { $set: { javaTransactionId: transaction.transactionId } },
+  { new: true, runValidators: true });
+  if (!linked) fail("Payment state changed. Please refresh.", 409);
+  await verifyCurrentPayment(order, linked);
+  const checkout = await javaPayment.initiateCheckout(transaction.transactionId, expiresAt);
+  if (linked.stripeSessionId && linked.stripeSessionId !== checkout.stripeSessionId) {
+    fail("Stripe session reference mismatch", 409);
+  }
+  const updated = await Payment.findOneAndUpdate({
+    _id: payment._id, order: order._id, user: order.user,
+    paymentEngine: "JAVA", status: "PENDING", javaTransactionId: transaction.transactionId,
+    $or: [{ stripeSessionId: null }, { stripeSessionId: checkout.stripeSessionId }],
+  }, { $set: { stripeSessionId: checkout.stripeSessionId } },
+  { new: true, runValidators: true });
+  if (!updated) fail("Payment state changed. Please refresh.", 409);
+  await verifyCurrentPayment(order, updated);
+  return checkoutResponse(order, updated, {
+    id: checkout.stripeSessionId,
+    url: checkout.checkoutUrl,
+    expires_at: Date.parse(checkout.expiresAt) / 1000,
+  });
 }
 
 // ========================================

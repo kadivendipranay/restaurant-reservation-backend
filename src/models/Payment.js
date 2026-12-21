@@ -1,6 +1,27 @@
 
+// src/models/Payment.js
+
 const mongoose = require("mongoose");
 const { randomUUID } = require("crypto");
+
+// ========================================
+// PAYMENT CONFIGURATION
+// ========================================
+
+const PAYMENT_ENGINES = ["NODE", "JAVA"];
+
+const PAYMENT_STATUSES = [
+  "PENDING",
+  "PROCESSING",
+  "SUCCESS",
+  "FAILED",
+  "EXPIRED",
+  "REFUNDED",
+];
+
+// ========================================
+// PAYMENT SCHEMA
+// ========================================
 
 const paymentSchema = new mongoose.Schema(
   {
@@ -9,7 +30,8 @@ const paymentSchema = new mongoose.Schema(
       required: true,
       unique: true,
       immutable: true,
-      default: () => `PAY-${randomUUID().toUpperCase()}`,
+      default: () =>
+        `PAY-${randomUUID().toUpperCase()}`,
     },
 
     order: {
@@ -33,7 +55,37 @@ const paymentSchema = new mongoose.Schema(
       immutable: true,
     },
 
-    // Amount in smallest currency unit (paise)
+    // ========================================
+    // MICROSERVICE INTEGRATION
+    // ========================================
+
+    // Identifies which backend manages the
+    // payment attempt.
+    paymentEngine: {
+      type: String,
+      enum: PAYMENT_ENGINES,
+      default: "NODE",
+      required: true,
+      immutable: true,
+    },
+
+    // Reference to Java MySQL transaction.
+    javaTransactionId: {
+      type: String,
+      trim: true,
+      maxlength: 50,
+      default: null,
+      match: [
+        /^TXN-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+        "Invalid Java transaction ID",
+      ],
+    },
+
+    // ========================================
+    // PAYMENT AMOUNT
+    // ========================================
+
+    // Amount in smallest currency unit (paise).
     amount: {
       type: Number,
       required: true,
@@ -52,16 +104,13 @@ const paymentSchema = new mongoose.Schema(
       immutable: true,
     },
 
+    // ========================================
+    // PAYMENT LIFECYCLE
+    // ========================================
+
     status: {
       type: String,
-      enum: [
-        "PENDING",
-        "PROCESSING",
-        "SUCCESS",
-        "FAILED",
-        "EXPIRED",
-        "REFUNDED",
-      ],
+      enum: PAYMENT_STATUSES,
       default: "PENDING",
       required: true,
     },
@@ -84,6 +133,10 @@ const paymentSchema = new mongoose.Schema(
       default: () => randomUUID(),
     },
 
+    // ========================================
+    // FAILURE INFORMATION
+    // ========================================
+
     failureCode: {
       type: String,
       default: "",
@@ -95,6 +148,10 @@ const paymentSchema = new mongoose.Schema(
       default: "",
       maxlength: 500,
     },
+
+    // ========================================
+    // PAYMENT TIMESTAMPS
+    // ========================================
 
     paidAt: {
       type: Date,
@@ -123,6 +180,10 @@ const paymentSchema = new mongoose.Schema(
   }
 );
 
+// ========================================
+// DATABASE INDEXES
+// ========================================
+
 // Order payment history
 paymentSchema.index({
   order: 1,
@@ -141,13 +202,36 @@ paymentSchema.index({
   createdAt: -1,
 });
 
+// Unique Java microservice transaction
+paymentSchema.index(
+  { javaTransactionId: 1 },
+  {
+    unique: true,
+    name: "unique_java_transaction_id",
+    partialFilterExpression: {
+      javaTransactionId: {
+        $type: "string",
+      },
+    },
+  }
+);
+
+// Payment engine and status filtering
+paymentSchema.index({
+  paymentEngine: 1,
+  status: 1,
+  createdAt: -1,
+});
+
 // Unique Stripe Checkout Session
 paymentSchema.index(
   { stripeSessionId: 1 },
   {
     unique: true,
     partialFilterExpression: {
-      stripeSessionId: { $type: "string" },
+      stripeSessionId: {
+        $type: "string",
+      },
     },
   }
 );
@@ -158,7 +242,9 @@ paymentSchema.index(
   {
     unique: true,
     partialFilterExpression: {
-      stripePaymentIntentId: { $type: "string" },
+      stripePaymentIntentId: {
+        $type: "string",
+      },
     },
   }
 );
@@ -170,11 +256,19 @@ paymentSchema.index(
     unique: true,
     partialFilterExpression: {
       status: {
-        $in: ["PENDING", "PROCESSING", "SUCCESS"],
+        $in: [
+          "PENDING",
+          "PROCESSING",
+          "SUCCESS",
+        ],
       },
     },
   }
 );
+
+// ========================================
+// EXPORT MODEL
+// ========================================
 
 module.exports = mongoose.model(
   "Payment",
