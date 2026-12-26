@@ -246,7 +246,7 @@ async function atomicUpdate(order, changes) {
       $set: changes,
     },
     {
-      new: true,
+      returnDocument: "after",
       runValidators: true,
     }
   );

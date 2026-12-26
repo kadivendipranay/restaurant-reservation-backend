@@ -696,7 +696,7 @@ async function createCheckoutSession(userId, orderId) {
       },
     },
     {
-      new: true,
+      returnDocument: "after",
       runValidators: true,
     }
   );
@@ -794,7 +794,7 @@ async function createJavaCheckout(order, payment) {
     $or: [{ javaTransactionId: null }, { javaTransactionId: transaction.transactionId }],
   }, {
     $set: { javaTransactionId: transaction.transactionId }
-  }, { new: true, runValidators: true });
+  }, { returnDocument: "after", runValidators: true });
 
   if (!linked) fail("Payment state changed. Please refresh.", 409);
 
@@ -842,7 +842,7 @@ async function createJavaCheckout(order, payment) {
     $or: [{ stripeSessionId: null }, { stripeSessionId: session.id }],
   }, {
     $set: { stripeSessionId: session.id }
-  }, { new: true, runValidators: true });
+  }, { returnDocument: "after", runValidators: true });
 
   if (!updated) fail("Payment state changed. Please refresh.", 409);
 
