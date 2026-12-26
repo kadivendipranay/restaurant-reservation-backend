@@ -1,5 +1,6 @@
 //payment.service.js
 const mongoose = require("mongoose");
+const { isJavaSandbox } = require("./javaPaymentEnvironment");
 
 const Order = require("../models/Order");
 const Payment = require("../models/Payment");
@@ -21,31 +22,27 @@ const ACTIVE_PAYMENT_STATUSES = [
 
 const MAX_TRANSACTION_ATTEMPTS = 3;
 
-// Only enable Java checkout for the local development sandbox.
-function isJavaSandbox() {
-  if (process.env.NODE_ENV === "production" ||
-      mongoose.connection.readyState !== 1 ||
-      mongoose.connection.name !== "restaurantdb_dev" ||
-      !process.env.STRIPE_SECRET_KEY?.trim().startsWith("sk_test_")) {
-    return false;
-  }
-
-  try {
-    const url = new URL(process.env.JAVA_PAYMENT_SERVICE_URL || "");
-    return ["http:", "https:"].includes(url.protocol) &&
-      ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) &&
-      url.port === "8081" && !url.username && !url.password;
-  } catch {
-    return false;
-  }
-}
-
+// Java checkout uses the shared, fail-closed local/cloud sandbox policy.
 function assertEngineAvailable(engine) {
-  if (engine === "NODE") return;
-  if (engine === "JAVA" &&
-      process.env.JAVA_CHECKOUT_ENABLED === "true" &&
-      isJavaSandbox()) return;
-  fail("Payment engine is not enabled for checkout", 503);
+  const staging = process.env.RESERVEDINE_DEPLOYMENT === "staging";
+
+  // Preserve the existing Node flow outside Java-only staging.
+  // Never fall back to the Node payment engine in the staging database.
+  if (engine === "NODE" && !staging) return;
+
+  if (
+    engine === "JAVA" &&
+    process.env.JAVA_CHECKOUT_ENABLED === "true" &&
+    isJavaSandbox()
+  ) {
+    return;
+  }
+
+  fail(
+    "Payment engine is not enabled for checkout",
+    503,
+    "PAYMENT_ENGINE_UNAVAILABLE"
+  );
 }
 
 function getConfiguredEngine() {
@@ -69,9 +66,10 @@ function createPaymentExpiration() {
 // VALIDATION HELPERS
 // ========================================
 
-const fail = (message, statusCode = 400) => {
+const fail = (message, statusCode = 400, code) => {
   throw Object.assign(new Error(message), {
     statusCode,
+    ...(code ? { code } : {}),
   });
 };
 
@@ -720,7 +718,7 @@ async function createCheckoutSession(userId, orderId) {
 }
 
 // ========================================
-// JAVA CHECKOUT (LOCAL SANDBOX ONLY)
+// JAVA CHECKOUT (AUTHORIZED LOCAL OR CLOUD SANDBOX)
 // ========================================
 
 function validateJavaCheckoutSession(order, payment, session, transactionId) {
@@ -730,7 +728,8 @@ function validateJavaCheckoutSession(order, payment, session, transactionId) {
       session.livemode !== false ||
       session.mode !== "payment" ||
       typeof session.id !== "string" ||
-      !session.id.startsWith("cs_test_") ||
+      !/^cs_test_[A-Za-z0-9]+$/.test(session.id) ||
+      !Number.isSafeInteger(session.expires_at) ||
       (payment.stripeSessionId && payment.stripeSessionId !== session.id) ||
       session.client_reference_id !== transactionId ||
       metadata.application !== "ReserveDine" ||
@@ -821,7 +820,7 @@ async function createJavaCheckout(order, payment) {
     sessionId = checkout.stripeSessionId;
   }
 
-  if (typeof sessionId !== "string" || !sessionId.startsWith("cs_test_")) {
+  if (typeof sessionId !== "string" || !/^cs_test_[A-Za-z0-9]+$/.test(sessionId)) {
     fail("Expected a Stripe test session", 502);
   }
 
@@ -940,4 +939,3 @@ module.exports = {
   createCheckoutSession,
   getPaymentStatus,
 };
-
