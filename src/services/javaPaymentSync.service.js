@@ -1,14 +1,23 @@
-// src/services/javaPaymentSync.service.js
 const mongoose = require("mongoose");
 const Payment = require("../models/Payment");
 const Order = require("../models/Order");
 const javaPayment = require("./javaPayment.client");
+const { isJavaSandbox } = require("./javaPaymentEnvironment");
+
+// ========================================
+// VALIDATION CONSTANTS
+// ========================================
 
 const ACTIVE = new Set(["PENDING", "PROCESSING"]);
 const OBJECT_ID = /^[a-f0-9]{24}$/i;
 const TXN_ID = /^TXN-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+const IDEMPOTENCY_KEY = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const TEST_SESSION = /^cs_test_[A-Za-z0-9]+$/;
 const INTENT_ID = /^pi_[A-Za-z0-9]+$/;
+
+// ========================================
+// VALIDATION HELPERS
+// ========================================
 
 function fail(message, statusCode = 409) {
   throw Object.assign(new Error(message), {
@@ -18,21 +27,32 @@ function fail(message, statusCode = 409) {
 }
 
 function validateEnvironment() {
-  if (
-    process.env.NODE_ENV === "production" ||
-    mongoose.connection.readyState !== 1 ||
-    mongoose.connection.name !== "restaurantdb_dev" ||
-    !process.env.STRIPE_SECRET_KEY?.trim().startsWith("sk_test_")
-  ) {
-    fail("Java payment synchronization requires the development sandbox", 503);
+  if (!isJavaSandbox()) {
+    fail(
+      "Java payment synchronization requires an authorized sandbox",
+      503
+    );
   }
 }
 
+function matches(value, pattern) {
+  return typeof value === "string" && pattern.test(value);
+}
+
 function timestamp(value) {
-  if (value instanceof Date) return value.getTime();
-  if (typeof value === "string" && value.endsWith("Z")) {
+  if (value instanceof Date) {
+    return value.getTime();
+  }
+
+  // Java Instant responses use UTC and may include fractional seconds.
+  // MongoDB Date values store millisecond precision.
+  if (
+    typeof value === "string" &&
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(value)
+  ) {
     return Date.parse(value);
   }
+
   return NaN;
 }
 
@@ -42,15 +62,28 @@ function sameDate(a, b) {
 }
 
 function validatePayment(payment) {
-  if (!payment) fail("Payment attempt not found", 404);
+  if (!payment) {
+    fail("Payment attempt not found", 404);
+  }
 
   if (
     payment.paymentEngine !== "JAVA" ||
     payment.provider !== "STRIPE" ||
     payment.livemode !== false ||
-    !TXN_ID.test(payment.javaTransactionId || "")
+    !matches(payment.javaTransactionId, TXN_ID)
   ) {
     fail("Payment is not a linked Java sandbox attempt");
+  }
+
+  // Both services must possess a real idempotency key. Missing values
+  // must never be treated as matching merely because both are undefined.
+  if (
+    !matches(String(payment._id), OBJECT_ID) ||
+    !matches(String(payment.order), OBJECT_ID) ||
+    !matches(String(payment.user), OBJECT_ID) ||
+    !matches(payment.idempotencyKey, IDEMPOTENCY_KEY)
+  ) {
+    fail("Java payment identity or idempotency key is invalid");
   }
 }
 
@@ -93,8 +126,8 @@ function validateSnapshot(payment, order, transaction) {
   const intentId = transaction.stripePaymentIntentId;
 
   if (
-    (sessionId != null && !TEST_SESSION.test(sessionId)) ||
-    (intentId != null && !INTENT_ID.test(intentId)) ||
+    (sessionId != null && !matches(sessionId, TEST_SESSION)) ||
+    (intentId != null && !matches(intentId, INTENT_ID)) ||
     (payment.stripeSessionId && payment.stripeSessionId !== sessionId) ||
     (payment.stripePaymentIntentId && payment.stripePaymentIntentId !== intentId)
   ) {
@@ -114,11 +147,15 @@ function result(code, payment, order, transaction) {
   };
 }
 
+// ========================================
+// ATOMIC PAYMENT AND ORDER SYNCHRONIZATION
+// ========================================
+
 // Internal use only. Never accept payment status from a browser request.
 async function syncJavaPayment(paymentId) {
   validateEnvironment();
 
-  if (typeof paymentId !== "string" || !OBJECT_ID.test(paymentId)) {
+  if (!matches(paymentId, OBJECT_ID)) {
     fail("Invalid payment attempt ID", 400);
   }
 
@@ -136,6 +173,10 @@ async function syncJavaPayment(paymentId) {
     let outcome;
 
     await dbSession.withTransaction(async () => {
+      // The driver may retry this callback after a transient failure.
+      // Never return a result left over from an earlier attempt.
+      outcome = undefined;
+
       validateEnvironment();
 
       // Re-read inside the transaction to detect concurrent state changes.
@@ -145,12 +186,16 @@ async function syncJavaPayment(paymentId) {
       const order = await Order.findById(payment.order).session(dbSession);
       validateSnapshot(payment, order, transaction);
 
-      // A repeated SUCCESS must not modify timestamps or write again.
+      // ========================================
+      // IDEMPOTENT SUCCESS
+      // ========================================
+
       if (payment.status === "SUCCESS") {
         if (
           order.paymentStatus !== "PAID" ||
           !payment.stripeSessionId ||
           !payment.stripePaymentIntentId ||
+          payment.refundedAt != null ||
           !sameDate(payment.paidAt, order.paidAt)
         ) {
           fail("Successful payment requires reconciliation");
@@ -168,6 +213,10 @@ async function syncJavaPayment(paymentId) {
         return;
       }
 
+      // ========================================
+      // IDEMPOTENT EXPIRATION
+      // ========================================
+
       if (payment.status === "EXPIRED") {
         if (
           transaction.status !== "EXPIRED" ||
@@ -175,6 +224,7 @@ async function syncJavaPayment(paymentId) {
           !payment.stripeSessionId ||
           payment.paidAt != null ||
           order.paidAt != null ||
+          payment.refundedAt != null ||
           payment.stripePaymentIntentId ||
           transaction.paidAt != null ||
           transaction.stripePaymentIntentId
@@ -190,7 +240,7 @@ async function syncJavaPayment(paymentId) {
         fail("Finalized payment requires manual reconciliation");
       }
 
-      // Do not overwrite cancellations, fulfilled orders, or paid orders.
+      // Do not overwrite cancellations, fulfilled orders or paid orders.
       if (
         order.status !== "PLACED" ||
         order.paymentStatus !== "PENDING" ||
@@ -202,22 +252,32 @@ async function syncJavaPayment(paymentId) {
       }
 
       switch (transaction.status) {
+        // ========================================
+        // NON-FINAL JAVA STATES
+        // ========================================
+
         case "CREATED":
         case "INITIATED":
         case "PENDING":
           outcome = result("AWAITING_PAYMENT", payment, order, transaction);
           return;
 
+        // ========================================
+        // VERIFIED SUCCESS
+        // ========================================
+
         case "SUCCESS": {
           const paidAt = timestamp(transaction.paidAt);
 
           if (
-            !TEST_SESSION.test(transaction.stripeSessionId || "") ||
-            !INTENT_ID.test(transaction.stripePaymentIntentId || "") ||
+            !matches(transaction.stripeSessionId, TEST_SESSION) ||
+            !matches(transaction.stripePaymentIntentId, INTENT_ID) ||
             !Number.isFinite(paidAt)
           ) {
             fail("Verified successful payment details are incomplete");
           }
+
+          validateEnvironment();
 
           payment.status = "SUCCESS";
           payment.stripeSessionId = transaction.stripeSessionId;
@@ -237,17 +297,23 @@ async function syncJavaPayment(paymentId) {
           return;
         }
 
+        // ========================================
+        // VERIFIED EXPIRATION
+        // ========================================
+
         case "EXPIRED":
           // Never expire based only on the local clock. Java must confirm
-          // the actual Stripe session has expired without a recorded payment.
+          // the actual Stripe session expired without a recorded payment.
           if (
-            !TEST_SESSION.test(transaction.stripeSessionId || "") ||
+            !matches(transaction.stripeSessionId, TEST_SESSION) ||
             transaction.paidAt != null ||
             transaction.stripePaymentIntentId ||
             payment.stripePaymentIntentId
           ) {
             fail("Expired Stripe session requires reconciliation");
           }
+
+          validateEnvironment();
 
           payment.status = "EXPIRED";
           payment.stripeSessionId = transaction.stripeSessionId;
@@ -261,6 +327,10 @@ async function syncJavaPayment(paymentId) {
 
           outcome = result("PAYMENT_EXPIRED", payment, order, transaction);
           return;
+
+        // ========================================
+        // MANUAL RECONCILIATION REQUIRED
+        // ========================================
 
         case "FAILED":
         case "CANCELLED":
@@ -277,6 +347,10 @@ async function syncJavaPayment(paymentId) {
       writeConcern: { w: "majority" },
       readPreference: "primary",
     });
+
+    if (!outcome) {
+      fail("Java payment synchronization did not complete", 503);
+    }
 
     return outcome;
   } finally {

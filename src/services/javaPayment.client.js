@@ -1,11 +1,15 @@
 // javaPayment.client.js
 
 const { z } = require('zod');
+const { getJavaSandboxOrigin } =
+  require('./javaPaymentEnvironment');
 
 // ========================================
 // CONFIGURATION
 // ========================================
 
+// Warm the cloud service before checkout tests. Requests remain bounded,
+// and writes are not automatically retried after an uncertain outcome.
 const REQUEST_TIMEOUT_MS = 15000;
 
 const PAYMENT_STATUSES = [
@@ -41,21 +45,41 @@ const transactionIdSchema = z.string().regex(
   /^TXN-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 );
 
-const referenceIdSchema = z.string().trim().min(1).max(100);
+const referenceIdSchema = z.string().trim().min(1).max(100)
+  .refine(
+    value => value !== '.' && value !== '..',
+    'Invalid reference ID'
+  );
 
 const paymentAttemptIdSchema = z.string().regex(/^[a-f0-9]{24}$/);
 const idempotencyKeySchema = z.string().regex(
   /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/
 );
 
-// Accept UTC ISO timestamps at whole-second precision only.
-const expirationSchema = z.iso.datetime().refine(value => {
-  const timestamp = Date.parse(value);
-  return Number.isFinite(timestamp) &&
-    timestamp % 1000 === 0 &&
-    /(?:\.0+)?Z$/.test(value) &&
-    !/\.\d*[1-9]\d*Z$/.test(value);
-}, 'Expiration must use whole-second UTC precision');
+// Java Instant responses are UTC. Allow fractional seconds for
+// creation/update/payment timestamps, while preserving the exact
+// original strings (including nanosecond precision).
+const timestampSchema = z.iso.datetime().refine(
+  value => Number.isFinite(Date.parse(value)),
+  'Invalid UTC timestamp'
+);
+
+// Expiration must contain seconds, with no nonzero fractional digits.
+const expirationSchema = timestampSchema.refine(
+  value => /T\d{2}:\d{2}:\d{2}(?:\.0+)?Z$/.test(value),
+  'Expiration must use whole-second UTC precision'
+);
+
+const amountSchema = z.number()
+  .min(1)
+  .max(9999999999.99)
+  .refine(
+    value => /^\d+(\.\d{1,2})?$/.test(String(value)),
+    'Amount must have at most two decimal places'
+  );
+
+const stripeSessionIdSchema = z.string().regex(/^cs_test_[A-Za-z0-9]+$/);
+const stripePaymentIntentIdSchema = z.string().regex(/^pi_[A-Za-z0-9]+$/);
 
 const paymentRequestSchema = z.object({
   paymentAttemptId: paymentAttemptIdSchema,
@@ -63,13 +87,7 @@ const paymentRequestSchema = z.object({
   orderId: referenceIdSchema,
   userId: referenceIdSchema,
 
-  amount: z.number()
-    .min(1)
-    .max(9999999999.99)
-    .refine(
-      value => /^\d+(\.\d{1,2})?$/.test(String(value)),
-      'Amount must have at most two decimal places'
-    ),
+  amount: amountSchema,
 
   currency: z.literal('INR').default('INR'),
   expiresAt: expirationSchema
@@ -78,12 +96,12 @@ const paymentRequestSchema = z.object({
 const paymentResponseSchema = z.object({
   paymentAttemptId: paymentAttemptIdSchema.nullable().optional(),
   idempotencyKey: idempotencyKeySchema.nullable().optional(),
-  stripeSessionId: z.string().startsWith('cs_test_').nullable().optional(),
-  stripePaymentIntentId: z.string().startsWith('pi_').nullable().optional(),
+  stripeSessionId: stripeSessionIdSchema.nullable().optional(),
+  stripePaymentIntentId: stripePaymentIntentIdSchema.nullable().optional(),
   transactionId: transactionIdSchema,
   orderId: referenceIdSchema,
   userId: referenceIdSchema,
-  amount: z.number().positive(),
+  amount: amountSchema,
   currency: z.literal('INR'),
   status: z.enum(PAYMENT_STATUSES),
   expiresAt: expirationSchema.nullable().optional(),
@@ -91,15 +109,15 @@ const paymentResponseSchema = z.object({
   paymentMethod: z.string().nullable().optional(),
   failureReason: z.string().nullable().optional(),
 
-  createdAt: z.string(),
-  updatedAt: z.string(),
-  paidAt: z.string().nullable().optional()
+  createdAt: timestampSchema,
+  updatedAt: timestampSchema,
+  paidAt: timestampSchema.nullable().optional()
 });
 
 const checkoutResponseSchema = z.object({
   transactionId: transactionIdSchema,
 
-  stripeSessionId: z.string().startsWith('cs_test_'),
+  stripeSessionId: stripeSessionIdSchema,
 
   checkoutUrl: z.string().url().refine(value => {
     try {
@@ -126,8 +144,7 @@ const checkoutResponseSchema = z.object({
 // ========================================
 
 function getBaseUrl() {
-  const configuredUrl =
-    process.env.JAVA_PAYMENT_SERVICE_URL?.trim();
+  const configuredUrl = process.env.JAVA_PAYMENT_SERVICE_URL?.trim();
 
   if (!configuredUrl) {
     throw new JavaPaymentError(
@@ -137,10 +154,8 @@ function getBaseUrl() {
     );
   }
 
-  let url;
-
   try {
-    url = new URL(configuredUrl);
+    new URL(configuredUrl);
   } catch {
     throw new JavaPaymentError(
       'Invalid Java payment service URL',
@@ -149,27 +164,19 @@ function getBaseUrl() {
     );
   }
 
-  // Local development only.
-  // Production communication additionally requires TLS and network restrictions.
+  // The shared policy validates the connected database, Stripe test
+  // mode, service token, deployment profile and permitted origin.
+  const origin = getJavaSandboxOrigin();
 
-  if (
-    process.env.NODE_ENV === 'production' ||
-    !['localhost', '127.0.0.1'].includes(url.hostname) ||
-    url.protocol !== 'http:' ||
-    url.username ||
-    url.password ||
-    url.search ||
-    url.hash ||
-    url.pathname !== '/'
-  ) {
+  if (!origin) {
     throw new JavaPaymentError(
-      'Java payment client is restricted to local development',
+      'Java payment sandbox configuration is invalid',
       503,
       'UNSUPPORTED_SERVICE_URL'
     );
   }
 
-  return url.origin;
+  return origin;
 }
 
 // ========================================
@@ -208,6 +215,16 @@ function validateInput(schema, value) {
 // GENERIC HTTP CLIENT
 // ========================================
 
+// Never allow an error while discarding an unsuccessful HTTP response
+// to hide the original status or response-format error.
+async function discardResponseBody(response) {
+  try {
+    await response.body?.cancel();
+  } catch {
+    // Best-effort cleanup; do not log response content.
+  }
+}
+
 async function request(
   endpoint,
   {
@@ -216,11 +233,12 @@ async function request(
     schema
   } = {}
 ) {
+  const token = getServiceToken();
   const url = `${getBaseUrl()}${endpoint}`;
 
   const headers = {
     Accept: 'application/json',
-    'X-Internal-Service-Token': getServiceToken()
+    'X-Internal-Service-Token': token
   };
 
   if (body !== undefined) {
@@ -247,7 +265,7 @@ async function request(
     // Handle unsuccessful HTTP responses.
 
     if (!response.ok) {
-      await response.body?.cancel();
+      await discardResponseBody(response);
 
       if (response.status === 401 || response.status === 403) {
         throw new JavaPaymentError(
@@ -290,11 +308,11 @@ async function request(
 
     // Parse and validate the response.
 
-    const contentType =
-      response.headers.get('content-type') || '';
+    const contentType = (response.headers.get('content-type') || '')
+      .split(';')[0].trim().toLowerCase();
 
-    if (!contentType.includes('application/json')) {
-      await response.body?.cancel();
+    if (contentType !== 'application/json') {
+      await discardResponseBody(response);
 
       throw new JavaPaymentError(
         'Unexpected payment service response format',
@@ -355,9 +373,8 @@ async function request(
     }
 
     console.error('Java payment communication failed:', {
-      errorType: error.name,
-      method,
-      endpoint
+      errorType: error?.name || 'Error',
+      method
     });
 
     throw new JavaPaymentError(

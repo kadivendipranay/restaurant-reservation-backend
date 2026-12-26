@@ -6,6 +6,8 @@ const Order = require("../src/models/Order");
 const Payment = require("../src/models/Payment");
 const java = require("../src/services/javaPayment.client");
 const { syncJavaPayment } = require("../src/services/javaPaymentSync.service");
+const { isJavaSandbox } =
+  require("../src/services/javaPaymentEnvironment");
 
 const [action, orderId] = process.argv.slice(2);
 const TEST_MARKER = "Java integration sandbox test";

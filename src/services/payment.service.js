@@ -5,6 +5,7 @@ const Order = require("../models/Order");
 const Payment = require("../models/Payment");
 const stripe = require("../config/stripe");
 const javaPayment = require("./javaPayment.client");
+const { syncJavaPayment } = require("./javaPaymentSync.service");
 
 // ========================================
 // PAYMENT CONFIGURATION
@@ -20,13 +21,30 @@ const ACTIVE_PAYMENT_STATUSES = [
 
 const MAX_TRANSACTION_ATTEMPTS = 3;
 
-// Keep disabled until verified Java-to-MongoDB synchronization exists.
-const JAVA_CHECKOUT_READY = false;
+// Only enable Java checkout for the local development sandbox.
+function isJavaSandbox() {
+  if (process.env.NODE_ENV === "production" ||
+      mongoose.connection.readyState !== 1 ||
+      mongoose.connection.name !== "restaurantdb_dev" ||
+      !process.env.STRIPE_SECRET_KEY?.trim().startsWith("sk_test_")) {
+    return false;
+  }
+
+  try {
+    const url = new URL(process.env.JAVA_PAYMENT_SERVICE_URL || "");
+    return ["http:", "https:"].includes(url.protocol) &&
+      ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) &&
+      url.port === "8081" && !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
 
 function assertEngineAvailable(engine) {
   if (engine === "NODE") return;
-  if (engine === "JAVA" && JAVA_CHECKOUT_READY &&
-      process.env.NODE_ENV !== "production") return;
+  if (engine === "JAVA" &&
+      process.env.JAVA_CHECKOUT_ENABLED === "true" &&
+      isJavaSandbox()) return;
   fail("Payment engine is not enabled for checkout", 503);
 }
 
@@ -701,10 +719,58 @@ async function createCheckoutSession(userId, orderId) {
   );
 }
 
-// Java routing is prepared but intentionally unreachable until synchronization is ready.
+// ========================================
+// JAVA CHECKOUT (LOCAL SANDBOX ONLY)
+// ========================================
+
+function validateJavaCheckoutSession(order, payment, session, transactionId) {
+  const metadata = session?.metadata || {};
+
+  if (!session ||
+      session.livemode !== false ||
+      session.mode !== "payment" ||
+      typeof session.id !== "string" ||
+      !session.id.startsWith("cs_test_") ||
+      (payment.stripeSessionId && payment.stripeSessionId !== session.id) ||
+      session.client_reference_id !== transactionId ||
+      metadata.application !== "ReserveDine" ||
+      metadata.paymentEngine !== "JAVA" ||
+      metadata.transactionId !== transactionId ||
+      metadata.orderId !== String(order._id) ||
+      metadata.paymentId !== String(payment._id) ||
+      metadata.userId !== String(order.user) ||
+      session.amount_total !== payment.amount ||
+      session.currency !== "inr" ||
+      session.expires_at * 1000 !== payment.expiresAt.getTime()) {
+    fail("Java Stripe Checkout verification failed", 502);
+  }
+
+  if (session.status !== "open" ||
+      session.payment_status !== "unpaid" ||
+      session.expires_at <= Math.floor(Date.now() / 1000)) {
+    fail("Payment session is closed or awaiting verification", 409);
+  }
+
+  let url;
+  try {
+    url = new URL(session.url);
+  } catch {
+    fail("Invalid Stripe Checkout URL", 502);
+  }
+
+  if (url.protocol !== "https:" ||
+      url.hostname !== "checkout.stripe.com" ||
+      url.username || url.password || url.port) {
+    fail("Untrusted Stripe Checkout URL", 502);
+  }
+}
+
 async function createJavaCheckout(order, payment) {
   assertEngineAvailable("JAVA");
+
   const expiresAt = payment.expiresAt.toISOString();
+
+  // Reusing the same attempt and stable key prevents duplicate Java transactions.
   const transaction = await javaPayment.createTransaction({
     paymentAttemptId: String(payment._id),
     idempotencyKey: payment.idempotencyKey,
@@ -714,74 +780,144 @@ async function createJavaCheckout(order, payment) {
     currency: payment.currency,
     expiresAt,
   });
+
   if (payment.javaTransactionId &&
       payment.javaTransactionId !== transaction.transactionId) {
     fail("Java transaction reference mismatch", 409);
   }
-  if (!["CREATED", "INITIATED"].includes(transaction.status)) {
-    fail("Java payment requires reconciliation", 409);
-  }
+
   const linked = await Payment.findOneAndUpdate({
-    _id: payment._id, order: order._id, user: order.user,
-    paymentEngine: "JAVA", status: "PENDING",
+    _id: payment._id,
+    order: order._id,
+    user: order.user,
+    paymentEngine: "JAVA",
+    status: "PENDING",
     $or: [{ javaTransactionId: null }, { javaTransactionId: transaction.transactionId }],
-  }, { $set: { javaTransactionId: transaction.transactionId } },
-  { new: true, runValidators: true });
+  }, {
+    $set: { javaTransactionId: transaction.transactionId }
+  }, { new: true, runValidators: true });
+
   if (!linked) fail("Payment state changed. Please refresh.", 409);
+
+  if (!["CREATED", "INITIATED"].includes(transaction.status)) {
+    // The status API will reconcile the existing attempt. Never start another payment.
+    fail("Java payment requires status verification. Refresh the order.", 409);
+  }
+
   await verifyCurrentPayment(order, linked);
-  const checkout = await javaPayment.initiateCheckout(transaction.transactionId, expiresAt);
-  if (linked.stripeSessionId && linked.stripeSessionId !== checkout.stripeSessionId) {
+
+  if (linked.stripeSessionId && transaction.stripeSessionId &&
+      linked.stripeSessionId !== transaction.stripeSessionId) {
     fail("Stripe session reference mismatch", 409);
   }
+
+  let sessionId = linked.stripeSessionId || transaction.stripeSessionId;
+  if (!sessionId) {
+    if (payment.expiresAt.getTime() <= Date.now() + 31 * 60 * 1000) {
+      fail("Payment attempt requires reconciliation before retrying", 409);
+    }
+
+    const checkout = await javaPayment.initiateCheckout(transaction.transactionId, expiresAt);
+    sessionId = checkout.stripeSessionId;
+  }
+
+  if (typeof sessionId !== "string" || !sessionId.startsWith("cs_test_")) {
+    fail("Expected a Stripe test session", 502);
+  }
+
+  // Verify the real session against our configured sandbox account,
+  // as demonstrated by the successful Module 10 integration test.
+  const session = await stripe.checkout.sessions.retrieve(sessionId);
+  if (!session || session.id !== sessionId) {
+    fail("Stripe session reference mismatch", 502);
+  }
+  validateJavaCheckoutSession(order, linked, session, transaction.transactionId);
+
   const updated = await Payment.findOneAndUpdate({
-    _id: payment._id, order: order._id, user: order.user,
-    paymentEngine: "JAVA", status: "PENDING", javaTransactionId: transaction.transactionId,
-    $or: [{ stripeSessionId: null }, { stripeSessionId: checkout.stripeSessionId }],
-  }, { $set: { stripeSessionId: checkout.stripeSessionId } },
-  { new: true, runValidators: true });
+    _id: payment._id,
+    order: order._id,
+    user: order.user,
+    paymentEngine: "JAVA",
+    status: "PENDING",
+    javaTransactionId: transaction.transactionId,
+    $or: [{ stripeSessionId: null }, { stripeSessionId: session.id }],
+  }, {
+    $set: { stripeSessionId: session.id }
+  }, { new: true, runValidators: true });
+
   if (!updated) fail("Payment state changed. Please refresh.", 409);
+
   await verifyCurrentPayment(order, updated);
-  return checkoutResponse(order, updated, {
-    id: checkout.stripeSessionId,
-    url: checkout.checkoutUrl,
-    expires_at: Date.parse(checkout.expiresAt) / 1000,
-  });
+  return checkoutResponse(order, updated, session);
 }
 
 // ========================================
 // GET CUSTOMER PAYMENT STATUS
 // ========================================
 
-async function getPaymentStatus(userId, orderId) {
-  if (!userId) {
-    fail("Authentication required", 401);
-  }
+const STATUS_FIELDS =
+  "paymentReference status amount currency paidAt expiresAt paymentEngine javaTransactionId";
 
-  if (!isValidId(orderId)) {
-    fail("Invalid order ID");
-  }
-
-  const order = await Order.findOne({
-    _id: orderId,
-    user: userId,
-  }).lean();
-
-  if (!order) {
-    fail("Order not found", 404);
-  }
+async function loadOwnedPayment(userId, orderId) {
+  const order = await Order.findOne({ _id: orderId, user: userId }).lean();
+  if (!order) fail("Order not found", 404);
 
   const payment = order.payment
     ? await Payment.findOne({
         _id: order.payment,
         order: order._id,
         user: userId,
-      })
-        .select(
-          "paymentReference status amount currency " +
-          "paidAt expiresAt"
-        )
-        .lean()
+      }).select(STATUS_FIELDS).lean()
     : null;
+
+  return { order, payment };
+}
+
+async function getPaymentStatus(userId, orderId) {
+  if (!userId) fail("Authentication required", 401);
+  if (!isValidId(orderId)) fail("Invalid order ID");
+
+  let { order, payment } = await loadOwnedPayment(userId, orderId);
+
+  // Status synchronization is restricted to the authenticated user's current
+  // Java attempt. Even if new Java checkouts are disabled, existing sandbox
+  // attempts may still be reconciled.
+  if (isJavaSandbox() &&
+      payment?.paymentEngine === "JAVA" &&
+      ["PENDING", "PROCESSING"].includes(payment.status) &&
+      payment.javaTransactionId &&
+      order.paymentStatus === "PENDING") {
+    try {
+      const result = await syncJavaPayment(String(payment._id));
+      if (result.result === "REQUIRES_RECONCILIATION") {
+        console.warn("Java payment requires reconciliation", {
+          paymentId: String(payment._id),
+        });
+      }
+    } catch (error) {
+      // Preserve the last verified state if Java is unavailable or verification
+      // fails. Never mark an order paid because a redirect or polling call happened.
+      console.warn("Java payment status refresh failed", {
+        paymentId: String(payment._id),
+        errorType: error.name,
+        statusCode: error.statusCode,
+      });
+    }
+
+    // Reload committed state after synchronization, including concurrent updates.
+    ({ order, payment } = await loadOwnedPayment(userId, orderId));
+  }
+
+  // Preserve the original public response shape; do not expose internal IDs.
+  const publicPayment = payment ? {
+    _id: payment._id,
+    paymentReference: payment.paymentReference,
+    status: payment.status,
+    amount: payment.amount,
+    currency: payment.currency,
+    paidAt: payment.paidAt,
+    expiresAt: payment.expiresAt,
+  } : null;
 
   return {
     orderId: order._id,
@@ -792,7 +928,7 @@ async function getPaymentStatus(userId, orderId) {
     totalAmount: order.totalAmount,
     currency: order.currency,
     paidAt: order.paidAt,
-    payment,
+    payment: publicPayment,
   };
 }
 
